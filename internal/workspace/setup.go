@@ -102,6 +102,28 @@ func SetupWorkspace(ctx context.Context, ws *v1alpha1.Workspace, targetPath stri
 		slog.Info("workspace already initialized; skipping maiden run setup", "path", targetPath)
 		return res, nil
 	}
+	plainMarker := filepath.Join(targetPath, markerDirName, InitializedMarkerFilename)
+	if markerPath != plainMarker {
+		if markerLinked(plainMarker) {
+			return nil, fmt.Errorf("marker path %s is a symbolic link; refusing to trust or write it", plainMarker)
+		}
+		if info, err := os.Lstat(plainMarker); err == nil && info.Mode().IsRegular() {
+			data, err := os.ReadFile(plainMarker)
+			if err != nil {
+				return res, fmt.Errorf("reading initialization marker %s: %w", plainMarker, err)
+			}
+			slog.Info("migrating workspace marker into git directory", "path", targetPath)
+			if err := os.MkdirAll(filepath.Dir(markerPath), dirPerm); err != nil {
+				return res, fmt.Errorf("writing initialization marker %s: %w", markerPath, err)
+			}
+			if err := os.WriteFile(markerPath, data, filePerm); err != nil {
+				return res, fmt.Errorf("writing initialization marker %s: %w", markerPath, err)
+			}
+			_ = os.Remove(plainMarker)
+			_ = os.Remove(filepath.Dir(plainMarker))
+			return res, nil
+		}
+	}
 	// A marker from before the workspace-volume change lives under AXDir. Migrate it, so a
 	// container that still has AXDir does not rerun setup over the agent's edits.
 	if data, err := os.ReadFile(filepath.Join(AXDir, MarkerName(targetPath))); err == nil && legacyOwnedBy(data, ws) {

@@ -573,3 +573,93 @@ func TestSetupWorkspace_RejectsEscapingPaths(t *testing.T) {
 		}
 	})
 }
+
+func TestSetupWorkspace_NotRerunAfterGitInit(t *testing.T) {
+	setTestAXDir(t, t.TempDir())
+	dir := t.TempDir()
+	ws := &v1alpha1.Workspace{
+		Metadata: &v1alpha1.ObjectMeta{Name: "ws"},
+		Spec: &v1alpha1.WorkspaceSpec{
+			Setup: &v1alpha1.WorkspaceSetup{
+				Files: []*v1alpha1.File{{Path: "notes.txt", Content: "initial"}},
+				Skills: &v1alpha1.SkillsConfig{
+					Registries: []*v1alpha1.SkillRegistry{{Provider: "ax", Query: "coding"}},
+				},
+			},
+		},
+	}
+	if _, err := workspace.SetupWorkspace(t.Context(), ws, dir); err != nil {
+		t.Fatal(err)
+	}
+
+	notes := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(notes, []byte("agent work"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", dir).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+
+	res, err := workspace.SetupWorkspace(t.Context(), ws, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsMaidenRun {
+		t.Error("setup ran again after git init")
+	}
+	got, err := os.ReadFile(notes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "agent work" {
+		t.Errorf("notes.txt = %q, want %q", got, "agent work")
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git", ".ax", workspace.InitializedMarkerFilename)); err != nil {
+		t.Errorf("marker not migrated into .git/.ax: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".ax", workspace.InitializedMarkerFilename)); !os.IsNotExist(err) {
+		t.Errorf("stale plain marker still exists: %v", err)
+	}
+	if st, err := os.Stat(filepath.Join(dir, ".ax", "skills")); err != nil || !st.IsDir() {
+		t.Errorf("default skills dir missing after marker migration: %v", err)
+	}
+
+	res3, err := workspace.SetupWorkspace(t.Context(), ws, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res3.IsMaidenRun {
+		t.Error("setup ran on third boot after git marker migration")
+	}
+}
+
+func TestSetupWorkspace_RefusesLinkedPlainMarkerAfterGitInit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symbolic links needs extra privileges on Windows")
+	}
+	tempDir := t.TempDir()
+	outside := filepath.Join(tempDir, "outside")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideMarker := filepath.Join(outside, workspace.InitializedMarkerFilename)
+	if err := os.WriteFile(outsideMarker, []byte("workspace: linked-git-ws\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(tempDir, "ws")
+	if out, err := exec.Command("git", "init", target).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	if err := os.Symlink(outside, filepath.Join(target, ".ax")); err != nil {
+		t.Fatal(err)
+	}
+	setTestAXDir(t, filepath.Join(tempDir, "ax-state-linked-git"))
+
+	ws := &v1alpha1.Workspace{Metadata: &v1alpha1.ObjectMeta{Name: "linked-git-ws"}}
+	if _, err := workspace.SetupWorkspace(t.Context(), ws, target); err == nil {
+		t.Fatal("SetupWorkspace() = nil, want error for linked .ax directory after git init")
+	}
+	if _, err := os.Stat(outsideMarker); err != nil {
+		t.Errorf("outside marker removed through symlink: %v", err)
+	}
+}
